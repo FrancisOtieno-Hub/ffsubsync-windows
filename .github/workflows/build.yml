@@ -110,7 +110,7 @@ jobs:
           python -c "t=open('testdata/shifted.srt',encoding='utf-8').read().replace('weather','w\u00e9ather'); open('latin1.srt','w',encoding='latin-1').write(t)"
           "$APP/ffsubsync.exe" testdata/speech_aac.mkv -i latin1.srt -o latin1_out.srt
           python tests/check_sync.py latin1_out.srt testdata/truth.srt
-          grep -q "w.ather" latin1_out.srt
+          python tests/check_encoding.py latin1_out.srt
 
       - name: Smoke test - the window can start (Tcl/Tk loads)
         shell: pwsh

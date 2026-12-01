@@ -1,0 +1,163 @@
+name: Build ffsubsync for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  FFSUBSYNC_VERSION: "0.5.1"
+
+jobs:
+  # ------------------------------------------------------------------ 1. ffmpeg + test media (Linux)
+  ffmpeg:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the cross-compiler and the test-media tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 nasm espeak-ng ffmpeg
+
+      - name: Build a minimal LGPL ffmpeg for Windows (checks itself)
+        run: bash scripts/build_ffmpeg.sh "$GITHUB_WORKSPACE/out"
+
+      - name: Make synthetic speech test media
+        run: python3 tests/make_testdata.py "$GITHUB_WORKSPACE/testdata"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-win64
+          path: out/ffmpeg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-source
+          path: out/source
+      - uses: actions/upload-artifact@v4
+        with:
+          name: testdata
+          path: testdata
+
+  # ------------------------------------------------------------------ 2. the bundle (Windows)
+  bundle:
+    needs: ffmpeg
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the pinned packages (ffsubsync without its GPL option)
+        run: |
+          python -m pip install -r packaging/requirements.txt -r packaging/build-requirements.txt
+          python -m pip install --no-deps "ffsubsync==$FFSUBSYNC_VERSION"
+          python -c "import importlib.util as u, sys; bad=[m for m in ('auditok','cchardet') if u.find_spec(m)]; print('unwanted packages installed:', bad); sys.exit(1 if bad else 0)"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-win64
+          path: ffmpeg-win64
+      - uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-source
+          path: ffmpeg-source
+      - uses: actions/download-artifact@v4
+        with:
+          name: testdata
+          path: testdata
+
+      - name: Freeze with PyInstaller
+        run: pyinstaller packaging/ffsubsync.spec --noconfirm --distpath dist --workpath build
+
+      - name: Assemble the bundle
+        run: |
+          APP=dist/ffsubsync-windows
+          mkdir -p "$APP/ffmpeg"
+          cp ffmpeg-win64/* "$APP/ffmpeg/"
+          cp packaging/README-bundle.txt "$APP/README.txt"
+          cp LICENSE "$APP/LICENSE-ffsubsync-windows-scripts.txt"
+          python scripts/collect_notices.py packaging/requirements.txt "$APP/THIRD-PARTY"
+          ls -la "$APP" "$APP/ffmpeg"
+          if find "$APP" -iname "*auditok*" -o -iname "*cchardet*" | grep -q .; then echo "ERROR: unwanted package in the bundle"; exit 1; fi
+
+      - name: Smoke test - the programs start
+        run: |
+          APP=dist/ffsubsync-windows
+          "$APP/ffmpeg/ffmpeg.exe" -version | head -3
+          "$APP/ffmpeg/ffprobe.exe" -version | head -1
+          "$APP/ffsubsync.exe" --version
+
+      - name: Smoke test - real syncing with the finished program
+        run: |
+          APP="$PWD/dist/ffsubsync-windows"
+          mkdir -p "path with spaces"
+          for f in speech.wav speech_aac.mkv speech_mp3.avi; do
+            cp "testdata/$f" "path with spaces/ref $f"
+            cp testdata/shifted.srt "path with spaces/late $f.srt"
+            "$APP/ffsubsync.exe" "path with spaces/ref $f" -i "path with spaces/late $f.srt" -o "path with spaces/out $f.srt"
+            python tests/check_sync.py "path with spaces/out $f.srt" testdata/truth.srt
+          done
+          # a subtitle file that is not UTF-8
+          python -c "t=open('testdata/shifted.srt',encoding='utf-8').read().replace('weather','w\u00e9ather'); open('latin1.srt','w',encoding='latin-1').write(t)"
+          "$APP/ffsubsync.exe" testdata/speech_aac.mkv -i latin1.srt -o latin1_out.srt
+          python tests/check_sync.py latin1_out.srt testdata/truth.srt
+          grep -q "w.ather" latin1_out.srt
+
+      - name: Smoke test - the window can start (Tcl/Tk loads)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\ffsubsync-windows\ffsubsync-window.exe" -ArgumentList "--check" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "window check failed with exit code $($p.ExitCode)" }
+
+      - name: Zip, source package and checksums
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then VER="${GITHUB_REF_NAME}"; else VER="dev-${GITHUB_SHA::7}"; fi
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          mkdir -p sources/python-sdists
+          cp ffmpeg-source/* sources/
+          cp packaging/requirements.txt packaging/build-requirements.txt sources/
+          git archive --format=zip -o sources/ffsubsync-windows-repo.zip HEAD
+          python scripts/fetch_sdists.py sources/python-sdists packaging/requirements.txt packaging/build-requirements.txt
+          python scripts/make_zip.py dist/ffsubsync-windows "dist/ffsubsync-windows-$VER.zip" ffsubsync-windows
+          python scripts/make_zip.py sources "dist/ffsubsync-windows-$VER-sources.zip" ffsubsync-windows-sources
+
+      - name: Write release notes
+        run: |
+          ZIP="ffsubsync-windows-$VER.zip"
+          SRC="ffsubsync-windows-$VER-sources.zip"
+          FFTAG="$(grep -m1 '^FFMPEG_TAG=' scripts/build_ffmpeg.sh | cut -d'"' -f2)"
+          FFCOMMIT="$(grep -m1 '^FFMPEG_COMMIT=' scripts/build_ffmpeg.sh | cut -d'"' -f2)"
+          sed -e "s|__ZIP__|$ZIP|g" -e "s|__SOURCES_ZIP__|$SRC|g" \
+              -e "s|__SHA256__|$(cut -d' ' -f1 "dist/$ZIP.sha256")|g" \
+              -e "s|__SOURCES_SHA256__|$(cut -d' ' -f1 "dist/$SRC.sha256")|g" \
+              -e "s|__FFSUBSYNC__|$FFSUBSYNC_VERSION|g" \
+              -e "s|__FFMPEG_TAG__|$FFTAG|g" -e "s|__FFMPEG_COMMIT__|$FFCOMMIT|g" \
+              RELEASE_TEMPLATE.md > dist/RELEASE_NOTES.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffsubsync-windows
+          path: |
+            dist/ffsubsync-windows-*.zip
+            dist/ffsubsync-windows-*.zip.sha256
+            dist/RELEASE_NOTES.md
+
+      - name: Publish release (tag pushes only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ffsubsync for Windows ${{ github.ref_name }} (unofficial build)
+          body_path: dist/RELEASE_NOTES.md
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/ffsubsync-windows-*.zip
+            dist/ffsubsync-windows-*.zip.sha256
